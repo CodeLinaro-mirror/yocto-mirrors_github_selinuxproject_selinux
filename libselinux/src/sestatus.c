@@ -45,6 +45,9 @@ static int fallback_enforcing;
 static int fallback_policyload;
 
 static void *fallback_netlink_thread = NULL;
+/* the process that opened the netlink socket of the fallback mode */
+static pid_t fallback_pid;
+static int fallback_resyncs;
 
 int avc_status_is_open(void)
 {
@@ -85,6 +88,54 @@ static inline uint32_t read_sequence(struct selinux_status_t *status)
 }
 
 /*
+ * fallback_check_nb
+ *
+ * It processes the pending event messages of the fallback mode.
+ * A netlink socket inherited across fork(2) has one receive queue for all
+ * the processes that hold it, so each event is only seen by the process
+ * that reads it first. A process that did not open the socket itself
+ * therefore replaces it with its own one. Since events may already have
+ * been consumed by another process, it also reads the enforcing mode from
+ * the kernel again and flushes the caches as a policy reload would.
+ * The caller must hold `status_lock'.
+ */
+static int fallback_check_nb(void)
+{
+	pid_t pid = getpid();
+	int enforcing;
+
+	if (fallback_pid != pid) {
+		avc_netlink_close();
+		if (avc_netlink_open(0) < 0)
+			return -1;
+
+		/* read it after the bind, a later change is in our queue */
+		enforcing = security_getenforce();
+		if (enforcing < 0)
+			return -1;
+		if (enforcing != fallback_enforcing) {
+			fallback_enforcing = enforcing;
+			if (avc_process_setenforce(enforcing) < 0)
+				return -1;
+		}
+
+		if (avc_ss_reset(0) < 0)
+			return -1;
+		selinux_flush_class_cache();
+
+		/*
+		 * The number of policy reloads is unknown here, so report
+		 * one that neither a reload nor an ancestor has reported.
+		 */
+		fallback_policyload = INT_MAX - fallback_resyncs++;
+		fallback_sequence += 2;
+		fallback_pid = pid;
+	}
+
+	return avc_netlink_check_nb();
+}
+
+/*
  * selinux_status_updated
  *
  * It returns whether something has been happened since the last call,
@@ -120,7 +171,7 @@ int selinux_status_updated(void)
 	__pthread_mutex_lock(&status_lock);
 
 	if (selinux_status == MAP_FAILED) {
-		if (avc_netlink_check_nb() < 0) {
+		if (fallback_check_nb() < 0) {
 			__pthread_mutex_unlock(&status_lock);
 			return -1;
 		}
@@ -188,7 +239,7 @@ int selinux_status_getenforce(void)
 		int rc;
 
 		__pthread_mutex_lock(&status_lock);
-		rc = (avc_netlink_check_nb() < 0) ? -1 : fallback_enforcing;
+		rc = (fallback_check_nb() < 0) ? -1 : fallback_enforcing;
 		__pthread_mutex_unlock(&status_lock);
 		return rc;
 	}
@@ -227,7 +278,7 @@ int selinux_status_policyload(void)
 		int rc;
 
 		__pthread_mutex_lock(&status_lock);
-		rc = (avc_netlink_check_nb() < 0) ? -1 : fallback_policyload;
+		rc = (fallback_check_nb() < 0) ? -1 : fallback_policyload;
 		__pthread_mutex_unlock(&status_lock);
 		return rc;
 	}
@@ -373,6 +424,7 @@ error:
 
 		/* mark as fallback mode */
 		selinux_status = MAP_FAILED;
+		fallback_pid = getpid();
 		last_seqno = 0; /* fallback_sequence starts at 0 below */
 
 		if (avc_using_threads) {

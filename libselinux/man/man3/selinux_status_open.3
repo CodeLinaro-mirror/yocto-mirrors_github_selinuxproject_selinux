@@ -51,6 +51,16 @@ In this case, this function tries to open a netlink socket using
 and overwrite corresponding callbacks (setenforce and policyload).
 Thus, we need to pay attention to the interaction with these interfaces,
 when fallback mode is enabled.
+A netlink socket delivers each event to only one of the processes that
+share it, so a child process created by
+.BR fork (2)
+replaces the inherited socket with its own one when it first calls
+.BR selinux_status_updated (),
+.BR selinux_status_getenforce ()
+or
+.BR selinux_status_policyload ()
+in fallback mode. As it may have missed events, that call reads the enforcing
+mode from the kernel and is handled as if the policy had been reloaded.
 .sp
 .BR selinux_status_close ()
 unmap the kernel status page and close its file descriptor, or close the
