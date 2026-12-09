@@ -765,6 +765,7 @@ void avc_audit(security_id_t ssid, security_id_t tsid, security_class_t tclass,
 static void avd_init(struct av_decision *avd)
 {
 	avd->allowed = 0;
+	avd->decided = 0;
 	avd->auditallow = 0;
 	avd->auditdeny = 0xffffffff;
 	avd->seqno = avc_cache.latest_notif;
@@ -784,6 +785,8 @@ int avc_has_perm_noaudit(security_id_t ssid, security_id_t tsid,
 	if (avd)
 		avd_init(avd);
 
+	if (avc_status_resync() < 0)
+		return -1;
 	if (!avc_using_threads && !avc_app_main_loop) {
 		(void)selinux_status_updated();
 	}
@@ -876,6 +879,8 @@ int avc_compute_create(security_id_t ssid, security_id_t tsid,
 	/* avc_init needs to be called before this function */
 	assert(avc_running);
 
+	if (avc_status_resync() < 0)
+		return -1;
 	avc_get_lock(avc_lock);
 
 	/* check for a cached entry */

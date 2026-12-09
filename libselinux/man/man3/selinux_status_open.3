@@ -55,12 +55,20 @@ A netlink socket delivers each event to only one of the processes that
 share it, so a child process created by
 .BR fork (2)
 replaces the inherited socket with its own one when it first calls
-.BR selinux_status_updated (),
-.BR selinux_status_getenforce ()
-or
-.BR selinux_status_policyload ()
-in fallback mode. As it may have missed events, that call reads the enforcing
-mode from the kernel and is handled as if the policy had been reloaded.
+an interface that polls the fallback status, checks an AVC permission,
+or acquires the netlink descriptor. The child refreshes the enforcing
+mode and resets the caches before using the new subscription. If this
+fails, the call fails and a subsequent call retries.
+.sp
+If the application had acquired the descriptor before the fork, these
+calls fail with
+.B ESTALE
+in the child and leave the descriptor intact.
+The child must relinquish it with
+.BR avc_netlink_release_fd (3)
+before reacquiring and registering its own descriptor in its event loop.
+The parent's subscription is unchanged. This does not support continuing
+a threaded AVC in the child of a multithreaded process.
 .sp
 .BR selinux_status_close ()
 unmap the kernel status page and close its file descriptor, or close the

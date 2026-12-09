@@ -36,6 +36,9 @@ extern void (*avc_func_free_lock)(void *);
 
 /* selinux status processing for netlink and sestatus */
 extern int avc_status_is_open(void);
+extern int avc_status_resync(void);
+extern int avc_netlink_open_socket(int blocking);
+extern int avc_netlink_drain(int strict);
 extern int avc_process_setenforce(int enforcing);
 extern int avc_process_policyload(uint32_t seqno);
 

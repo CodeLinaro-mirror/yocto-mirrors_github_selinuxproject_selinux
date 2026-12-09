@@ -47,7 +47,7 @@ static int fallback_policyload;
 static void *fallback_netlink_thread = NULL;
 /* the process that opened the netlink socket of the fallback mode */
 static pid_t fallback_pid;
-static int fallback_resyncs;
+static __thread int resyncing;
 
 int avc_status_is_open(void)
 {
@@ -87,52 +87,75 @@ static inline uint32_t read_sequence(struct selinux_status_t *status)
 	return seqno;
 }
 
-/*
- * fallback_check_nb
- *
- * It processes the pending event messages of the fallback mode.
- * A netlink socket inherited across fork(2) has one receive queue for all
- * the processes that hold it, so each event is only seen by the process
- * that reads it first. A process that did not open the socket itself
- * therefore replaces it with its own one. Since events may already have
- * been consumed by another process, it also reads the enforcing mode from
- * the kernel again and flushes the caches as a policy reload would.
- * The caller must hold `status_lock'.
- */
-static int fallback_check_nb(void)
+/* Return 1 after resync, 0 if unnecessary, or -1 with the error. */
+int avc_status_resync(void)
 {
-	pid_t pid = getpid();
-	int enforcing;
+	pid_t owner = __atomic_load_n(&fallback_pid, __ATOMIC_ACQUIRE);
+	pid_t pid;
+	uint32_t sequence;
+	int generation, enforcing, error = 0;
 
-	if (fallback_pid != pid) {
-		avc_netlink_close();
-		if (avc_netlink_open(0) < 0)
-			return -1;
-
-		/* read it after the bind, a later change is in our queue */
-		enforcing = security_getenforce();
-		if (enforcing < 0)
-			return -1;
-		if (enforcing != fallback_enforcing) {
-			fallback_enforcing = enforcing;
-			if (avc_process_setenforce(enforcing) < 0)
-				return -1;
-		}
-
-		if (avc_ss_reset(0) < 0)
-			return -1;
-		selinux_flush_class_cache();
-
-		/*
-		 * The number of policy reloads is unknown here, so report
-		 * one that neither a reload nor an ancestor has reported.
-		 */
-		fallback_policyload = INT_MAX - fallback_resyncs++;
-		fallback_sequence += 2;
-		fallback_pid = pid;
+	if (!owner)
+		return 0;
+	pid = getpid();
+	if (owner == pid)
+		return 0;
+	if (!selinux_status && !avc_running)
+		return 0;
+	if (avc_app_main_loop || selinux_status != MAP_FAILED) {
+		errno = ESTALE;
+		return -1;
+	}
+	if (avc_using_threads) {
+		errno = ECHILD;
+		return -1;
+	}
+	/* A reset callback can itself ask for a decision. */
+	if (resyncing) {
+		errno = EAGAIN;
+		return -1;
 	}
 
-	return avc_netlink_check_nb();
+	__pthread_mutex_lock(&status_lock);
+	if (__atomic_load_n(&fallback_pid, __ATOMIC_RELAXED) == pid)
+		goto out;
+	resyncing = 1;
+	generation = fallback_policyload;
+	sequence = fallback_sequence;
+	avc_netlink_close();
+	if (avc_netlink_open_socket(0) < 0)
+		goto fail;
+	enforcing = security_getenforce();
+	if (enforcing < 0)
+		goto fail;
+	if (enforcing != fallback_enforcing ||
+	    (avc_running && !avc_setenforce && enforcing != avc_enforcing)) {
+		if (avc_process_setenforce(enforcing))
+			goto fail;
+		fallback_enforcing = enforcing;
+	}
+	if (avc_ss_reset(0))
+		goto fail;
+	selinux_flush_class_cache();
+
+	/* Change the generation even when no notification survived the fork. */
+	fallback_policyload = generation == INT_MAX ? INT_MAX - 1 : INT_MAX;
+	fallback_sequence += 2;
+	if (avc_netlink_drain(1) < 0)
+		goto fail;
+	__atomic_store_n(&fallback_pid, pid, __ATOMIC_RELEASE);
+	goto out;
+fail:
+	error = errno ? errno : EIO;
+	fallback_sequence = sequence;
+	fallback_policyload = generation;
+	avc_netlink_close();
+out:
+	resyncing = 0;
+	__pthread_mutex_unlock(&status_lock);
+	if (error)
+		errno = error;
+	return error ? -1 : 1;
 }
 
 /*
@@ -155,6 +178,8 @@ int selinux_status_updated(void)
 		errno = EINVAL;
 		return -1;
 	}
+	if (avc_status_resync() < 0)
+		return -1;
 
 	/*
 	 * Fast path with no locking is only possible when the status page
@@ -171,7 +196,7 @@ int selinux_status_updated(void)
 	__pthread_mutex_lock(&status_lock);
 
 	if (selinux_status == MAP_FAILED) {
-		if (fallback_check_nb() < 0) {
+		if (avc_netlink_drain(0) < 0) {
 			__pthread_mutex_unlock(&status_lock);
 			return -1;
 		}
@@ -238,8 +263,10 @@ int selinux_status_getenforce(void)
 	if (selinux_status == MAP_FAILED) {
 		int rc;
 
+		if (avc_status_resync() < 0)
+			return -1;
 		__pthread_mutex_lock(&status_lock);
-		rc = (fallback_check_nb() < 0) ? -1 : fallback_enforcing;
+		rc = (avc_netlink_drain(0) < 0) ? -1 : fallback_enforcing;
 		__pthread_mutex_unlock(&status_lock);
 		return rc;
 	}
@@ -277,8 +304,10 @@ int selinux_status_policyload(void)
 	if (selinux_status == MAP_FAILED) {
 		int rc;
 
+		if (avc_status_resync() < 0)
+			return -1;
 		__pthread_mutex_lock(&status_lock);
-		rc = (fallback_check_nb() < 0) ? -1 : fallback_policyload;
+		rc = (avc_netlink_drain(0) < 0) ? -1 : fallback_policyload;
 		__pthread_mutex_unlock(&status_lock);
 		return rc;
 	}
@@ -362,6 +391,8 @@ int selinux_status_open(int fallback)
 	long pagesize;
 	uint32_t seqno;
 
+	if (avc_status_resync() < 0)
+		return -1;
 	if (selinux_status != NULL) {
 		return (selinux_status == MAP_FAILED) ? 1 : 0;
 	}
@@ -400,6 +431,7 @@ int selinux_status_open(int fallback)
 	 * is processed rather than taken as the starting point.
 	 */
 	last_seqno = seqno;
+	__atomic_store_n(&fallback_pid, 0, __ATOMIC_RELEASE);
 
 	/* No need to use avc threads if the kernel status page is available */
 	avc_using_threads = 0;
@@ -424,7 +456,7 @@ error:
 
 		/* mark as fallback mode */
 		selinux_status = MAP_FAILED;
-		fallback_pid = getpid();
+		__atomic_store_n(&fallback_pid, getpid(), __ATOMIC_RELEASE);
 		last_seqno = 0; /* fallback_sequence starts at 0 below */
 
 		if (avc_using_threads) {
@@ -465,6 +497,11 @@ void selinux_status_close(void)
 		avc_netlink_release_fd();
 		avc_netlink_close();
 		selinux_status = NULL;
+		/* Closing status alone does not discard an inherited AVC. */
+		if (!avc_running ||
+		    __atomic_load_n(&fallback_pid, __ATOMIC_RELAXED) ==
+			    getpid())
+			__atomic_store_n(&fallback_pid, 0, __ATOMIC_RELEASE);
 		return;
 	}
 

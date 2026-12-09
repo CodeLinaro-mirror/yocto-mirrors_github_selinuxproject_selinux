@@ -98,7 +98,7 @@ int avc_process_policyload(uint32_t seqno)
 /* netlink socket code */
 static int fd = -1;
 
-int avc_netlink_open(int blocking)
+int avc_netlink_open_socket(int blocking)
 {
 	int len, rc = 0;
 	struct sockaddr_nl addr;
@@ -130,6 +130,18 @@ int avc_netlink_open(int blocking)
 	}
 out:
 	return rc;
+}
+
+int avc_netlink_open(int blocking)
+{
+	int rc = avc_status_resync();
+
+	if (rc < 0)
+		return -1;
+	if (rc == 0)
+		return avc_netlink_open_socket(blocking);
+	/* Resync already opened a nonblocking socket for this call. */
+	return blocking ? fcntl(fd, F_SETFL, 0) : 0;
 }
 
 void avc_netlink_close(void)
@@ -264,7 +276,7 @@ static int avc_netlink_process(void *buf)
 	return 0;
 }
 
-int avc_netlink_check_nb(void)
+int avc_netlink_drain(int strict)
 {
 	int rc;
 	char buf[1024] __attribute__((aligned));
@@ -285,8 +297,17 @@ int avc_netlink_check_nb(void)
 			}
 		}
 
-		(void)avc_netlink_process(buf);
+		rc = avc_netlink_process(buf);
+		if (strict && rc)
+			return -1;
 	}
+}
+
+int avc_netlink_check_nb(void)
+{
+	if (avc_status_resync() < 0)
+		return -1;
+	return avc_netlink_drain(0);
 }
 
 /* run routine for the netlink listening thread */
@@ -295,6 +316,8 @@ void avc_netlink_loop(void)
 	int rc;
 	char buf[1024] __attribute__((aligned));
 
+	if (avc_status_resync() < 0)
+		return;
 	while (1) {
 		errno = 0;
 		rc = avc_netlink_receive(buf, sizeof(buf), 1);
@@ -323,6 +346,8 @@ void avc_netlink_loop(void)
 
 int avc_netlink_acquire_fd(void)
 {
+	if (avc_status_resync() < 0)
+		return -1;
 	if (fd < 0) {
 		int rc = 0;
 		rc = avc_netlink_open(0);

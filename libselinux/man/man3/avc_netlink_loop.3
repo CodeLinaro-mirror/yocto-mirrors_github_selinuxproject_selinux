@@ -59,6 +59,15 @@ If no such socket descriptor exists,
 will first call
 .BR avc_netlink_open (3)
 and then return the resulting fd.
+.sp
+When the SELinux status interface is using netlink fallback after a fork,
+acquisition resynchronizes the child before returning a descriptor.
+If the child inherited a descriptor already acquired by the application,
+acquisition and AVC permission checks fail with
+.B ESTALE
+until the child calls
+.BR avc_netlink_release_fd (3).
+Register the newly acquired descriptor in the child's event loop.
 
 .BR avc_netlink_release_fd ()
 returns control of the netlink socket to the userspace AVC, re-enabling

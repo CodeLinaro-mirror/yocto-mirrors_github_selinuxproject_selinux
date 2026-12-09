@@ -45,6 +45,8 @@ int selinux_check_access(const char *scon, const char *tcon, const char *class,
 	if (rc < 0)
 		return rc;
 
+	if (avc_status_resync() < 0)
+		return -1;
 	(void)selinux_status_updated();
 
 	selinux_string_to_class_perm(class, perm, &sclass, &av);
