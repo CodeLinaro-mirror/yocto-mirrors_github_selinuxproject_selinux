@@ -2301,6 +2301,7 @@ static int semanage_direct_set_enabled(semanage_handle_t *sh,
 	int ret = 0;
 
 	char fn[PATH_MAX];
+	char ro_fn[PATH_MAX];
 	const char *path = NULL;
 	FILE *fp = NULL;
 	semanage_module_info_t *modinfo = NULL;
@@ -2379,6 +2380,27 @@ static int semanage_direct_set_enabled(semanage_handle_t *sh,
 
 		break;
 	case 1: /* enable the module */
+		/*
+		 * A read-only store may still carry a disabled marker for
+		 * this module; the writable store cannot override it. Check
+		 * this first: if the module cannot be enabled, the marker in
+		 * the writable store has to stay.
+		 */
+		ret = semanage_module_find_disabled(sh, modinfo, 1, ro_fn,
+						    sizeof(ro_fn));
+		if (ret < 0) {
+			status = -1;
+			goto cleanup;
+		}
+		if (ret > 0) {
+			errno = 0;
+			ERR(sh,
+			    "Module %s is disabled by the read-only store at %s and cannot be enabled here.",
+			    modkey->name, ro_fn);
+			status = -1;
+			goto cleanup;
+		}
+
 		if (unlink(fn) < 0) {
 			if (errno != ENOENT) {
 				ERR(sh, "Unable to enable module %s",
@@ -2389,23 +2411,6 @@ static int semanage_direct_set_enabled(semanage_handle_t *sh,
 				/* module already enabled */
 				errno = 0;
 			}
-		}
-
-		/*
-		 * A read-only store may still carry a disabled marker for
-		 * this module; the writable store cannot override it.
-		 */
-		if (semanage_ro_root_count() > 0 &&
-		    semanage_module_find_path(sh, modinfo,
-					      SEMANAGE_MODULE_PATH_DISABLED, fn,
-					      sizeof(fn)) == 0 &&
-		    access(fn, F_OK) == 0) {
-			errno = 0;
-			ERR(sh,
-			    "Module %s is disabled by the read-only store at %s and cannot be enabled here.",
-			    modkey->name, fn);
-			status = -1;
-			goto cleanup;
 		}
 
 		break;
@@ -2465,7 +2470,6 @@ static int semanage_direct_get_module_info(semanage_handle_t *sh,
 	char fn[PATH_MAX];
 	FILE *fp = NULL;
 	size_t size = 0;
-	struct stat sb;
 	char *tmp = NULL;
 
 	int i = 0;
@@ -2591,32 +2595,17 @@ static int semanage_direct_get_module_info(semanage_handle_t *sh,
 	fp = NULL;
 
 	/* lookup enabled/disabled status */
-	ret = semanage_module_find_path(
-		sh, *modinfo, SEMANAGE_MODULE_PATH_DISABLED, fn, sizeof(fn));
-	if (ret != 0) {
+	ret = semanage_module_find_disabled(sh, *modinfo, 0, fn, sizeof(fn));
+	if (ret < 0) {
 		status = -1;
 		goto cleanup;
 	}
 
 	/* set enabled/disabled status */
-	if (stat(fn, &sb) < 0) {
-		if (errno != ENOENT) {
-			ERR(sh, "Unable to access %s.", fn);
-			status = -1;
-			goto cleanup;
-		}
-
-		ret = semanage_module_info_set_enabled(sh, *modinfo, 1);
-		if (ret != 0) {
-			status = -1;
-			goto cleanup;
-		}
-	} else {
-		ret = semanage_module_info_set_enabled(sh, *modinfo, 0);
-		if (ret != 0) {
-			status = -1;
-			goto cleanup;
-		}
+	ret = semanage_module_info_set_enabled(sh, *modinfo, !ret);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
 	}
 
 cleanup:
@@ -2631,140 +2620,6 @@ cleanup:
 
 	if (fp != NULL)
 		fclose(fp);
-	return status;
-}
-
-static int
-semanage_direct_set_module_info(semanage_handle_t *sh,
-				const semanage_module_info_t *modinfo)
-{
-	int status = 0;
-	int ret = 0;
-
-	char fn[PATH_MAX];
-	const char *path = NULL;
-	int enabled = 0;
-	semanage_module_info_t *modinfo_tmp = NULL;
-
-	semanage_module_key_t modkey;
-	ret = semanage_module_key_init(sh, &modkey);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	/* check transaction */
-	if (!sh->is_in_transaction) {
-		if (semanage_begin_transaction(sh) < 0) {
-			status = -1;
-			goto cleanup;
-		}
-	}
-
-	/* validate module */
-	ret = semanage_module_info_validate(modinfo);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	sh->modules_modified = 1;
-
-	/* check for modules path, create if missing */
-	path = semanage_path(SEMANAGE_TMP, SEMANAGE_MODULES);
-
-	ret = semanage_mkdir(sh, path);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	/* write priority */
-	ret = semanage_module_get_path(
-		sh, modinfo, SEMANAGE_MODULE_PATH_PRIORITY, fn, sizeof(fn));
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	ret = semanage_mkdir(sh, fn);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	/* write name */
-	ret = semanage_module_get_path(sh, modinfo, SEMANAGE_MODULE_PATH_NAME,
-				       fn, sizeof(fn));
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	ret = semanage_mkdir(sh, fn);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	/* write ext */
-	ret = semanage_direct_write_langext(sh, modinfo->lang_ext, modinfo);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	/* write enabled/disabled status */
-
-	/* check for disabled path, create if missing */
-	path = semanage_path(SEMANAGE_TMP, SEMANAGE_MODULES_DISABLED);
-
-	ret = semanage_mkdir(sh, path);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	ret = semanage_module_get_path(
-		sh, modinfo, SEMANAGE_MODULE_PATH_DISABLED, fn, sizeof(fn));
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	ret = semanage_module_key_set_name(sh, &modkey, modinfo->name);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-	if (modinfo->enabled == -1) {
-		/* default to enabled */
-		enabled = 1;
-
-		/* check if a module is already installed */
-		ret = semanage_module_get_module_info(sh, &modkey,
-						      &modinfo_tmp);
-		if (ret == 0) {
-			/* set enabled status to current one */
-			enabled = modinfo_tmp->enabled;
-		}
-	} else {
-		enabled = modinfo->enabled;
-	}
-
-	ret = semanage_module_set_enabled(sh, &modkey, enabled);
-	if (ret != 0) {
-		status = -1;
-		goto cleanup;
-	}
-
-cleanup:
-	semanage_module_key_destroy(sh, &modkey);
-
-	semanage_module_info_destroy(sh, modinfo_tmp);
-	free(modinfo_tmp);
-
 	return status;
 }
 
@@ -2878,6 +2733,201 @@ static int semanage_scan_modules_root(semanage_handle_t *sh,
 	}
 
 	free_scandir_result(priorities, priorities_len);
+	return status;
+}
+
+/*
+ * Get the enabled status that a module of this name has before it is
+ * installed again: 0 or 1, or -1 if there is none. Returns 0 on success, -1 on
+ * error.
+ *
+ * Only look at the names in the stores. The metadata of the module can be
+ * missing or damaged, and installing the module is the way to repair it.
+ */
+static int semanage_installed_status(semanage_handle_t *sh, const char *name,
+				     int *enabled)
+{
+	struct raw_module *raw = NULL;
+	int raw_len = 0, found = 0, status = -1;
+	unsigned int r;
+	int disabled;
+	char fn[PATH_MAX];
+	semanage_module_info_t modinfo;
+
+	*enabled = -1;
+
+	if (semanage_module_info_init(sh, &modinfo) != 0)
+		return -1;
+
+	if (semanage_scan_modules_root(sh,
+				       semanage_path(sh->is_in_transaction ?
+							     SEMANAGE_TMP :
+							     SEMANAGE_ACTIVE,
+						     SEMANAGE_MODULES),
+				       &raw, &raw_len) != 0)
+		goto cleanup;
+
+	for (r = 0; r < semanage_ro_root_count(); r++) {
+		if (semanage_scan_modules_root(
+			    sh, semanage_ro_active_path(r, SEMANAGE_MODULES),
+			    &raw, &raw_len) != 0)
+			goto cleanup;
+	}
+
+	for (int i = 0; i < raw_len && !found; i++)
+		found = !strcmp(raw[i].name, name);
+
+	if (found) {
+		if (semanage_module_info_set_name(sh, &modinfo, name) != 0)
+			goto cleanup;
+		disabled = semanage_module_find_disabled(sh, &modinfo, 0, fn,
+							 sizeof(fn));
+		if (disabled < 0)
+			goto cleanup;
+		*enabled = !disabled;
+	}
+
+	status = 0;
+
+cleanup:
+	for (int i = 0; i < raw_len; i++)
+		free(raw[i].name);
+	free(raw);
+	semanage_module_info_destroy(sh, &modinfo);
+	return status;
+}
+
+static int
+semanage_direct_set_module_info(semanage_handle_t *sh,
+				const semanage_module_info_t *modinfo)
+{
+	int status = 0;
+	int ret = 0;
+
+	char fn[PATH_MAX];
+	const char *path = NULL;
+	int enabled = 0;
+
+	semanage_module_key_t modkey;
+	ret = semanage_module_key_init(sh, &modkey);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	/* check transaction */
+	if (!sh->is_in_transaction) {
+		if (semanage_begin_transaction(sh) < 0) {
+			status = -1;
+			goto cleanup;
+		}
+	}
+
+	/* validate module */
+	ret = semanage_module_info_validate(modinfo);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	sh->modules_modified = 1;
+
+	ret = semanage_module_key_set_name(sh, &modkey, modinfo->name);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	enabled = modinfo->enabled;
+	if (enabled == -1) {
+		/*
+		 * Keep the status of a module that is already installed. Look
+		 * before the module is written below: afterwards there is
+		 * always one, and it would inherit a stale disabled file left
+		 * behind by a module that no longer exists in any store.
+		 */
+		ret = semanage_installed_status(sh, modinfo->name, &enabled);
+		if (ret != 0) {
+			status = -1;
+			goto cleanup;
+		}
+
+		/* default to enabled */
+		if (enabled == -1)
+			enabled = 1;
+	}
+
+	/* check for modules path, create if missing */
+	path = semanage_path(SEMANAGE_TMP, SEMANAGE_MODULES);
+
+	ret = semanage_mkdir(sh, path);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	/* write priority */
+	ret = semanage_module_get_path(
+		sh, modinfo, SEMANAGE_MODULE_PATH_PRIORITY, fn, sizeof(fn));
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	ret = semanage_mkdir(sh, fn);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	/* write name */
+	ret = semanage_module_get_path(sh, modinfo, SEMANAGE_MODULE_PATH_NAME,
+				       fn, sizeof(fn));
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	ret = semanage_mkdir(sh, fn);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	/* write ext */
+	ret = semanage_direct_write_langext(sh, modinfo->lang_ext, modinfo);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	/* write enabled/disabled status */
+
+	/* check for disabled path, create if missing */
+	path = semanage_path(SEMANAGE_TMP, SEMANAGE_MODULES_DISABLED);
+
+	ret = semanage_mkdir(sh, path);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	ret = semanage_module_get_path(
+		sh, modinfo, SEMANAGE_MODULE_PATH_DISABLED, fn, sizeof(fn));
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+	ret = semanage_module_set_enabled(sh, &modkey, enabled);
+	if (ret != 0) {
+		status = -1;
+		goto cleanup;
+	}
+
+cleanup:
+	semanage_module_key_destroy(sh, &modkey);
+
 	return status;
 }
 
@@ -3041,6 +3091,7 @@ static int semanage_direct_install_info(semanage_handle_t *sh,
 	int status = 0;
 	int ret = 0;
 	int type;
+	int enabled;
 
 	char path[PATH_MAX];
 	mode_t mask = umask(0077);
@@ -3085,8 +3136,15 @@ static int semanage_direct_install_info(semanage_handle_t *sh,
 			     modinfo->name, higher_info->priority,
 			     modinfo->priority);
 		}
+	}
 
-		if (higher_info->enabled == 0 && modinfo->enabled == -1) {
+	if (modinfo->enabled == -1) {
+		ret = semanage_installed_status(sh, modinfo->name, &enabled);
+		if (ret != 0) {
+			status = -2;
+			goto cleanup;
+		}
+		if (enabled == 0) {
 			errno = 0;
 			WARN(sh,
 			     "%s module will be disabled after install as there is a disabled instance of this module present in the system.",
