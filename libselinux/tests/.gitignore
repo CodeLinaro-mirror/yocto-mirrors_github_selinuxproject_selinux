@@ -31,3 +31,4 @@ test-restorecon-digest
 /test-customizable-load
 /test-seuser-group-lookup
 /test-none-precedence
+/test-regex-stems
