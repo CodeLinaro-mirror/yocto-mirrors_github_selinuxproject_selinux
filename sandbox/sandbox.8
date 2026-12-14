@@ -13,7 +13,7 @@ sandbox \- Run cmd under an SELinux sandbox
 .PP
 Run the
 .I cmd
-application within a tightly confined SELinux domain.  The default sandbox domain only allows applications the ability to read and write stdin, stdout and any other file descriptors handed to it. It is not allowed to open any other files.  The \-M option will mount an alternate homedir and tmpdir to be used by the sandbox.
+application within a tightly confined SELinux domain.  The default sandbox domain only allows applications the ability to read and write stdin, stdout and any other file descriptors handed to it. It is not allowed to open any other files.  When the application exits, sandbox kills any process that it left behind, or, if the policy does not allow the caller to kill it, waits for it to exit, so that no such process keeps the file descriptors handed to the sandbox after sandbox returns.  The \-M option will mount an alternate homedir and tmpdir to be used by the sandbox.
 
 If you have the
 .I policycoreutils-sandbox

@@ -78,6 +78,83 @@ def setup_sighandlers():
     signal.signal(signal.SIGTERM, sighandler)
 
 
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def set_child_subreaper():
+    # Make descendants of the sandboxed command that are orphaned become
+    # children of this process instead of init, so that they can be found
+    # and reaped by reap_descendants().
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
+def list_children():
+    children = set()
+    found = False
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            with open("/proc/self/task/%s/children" % tid) as f:
+                children.update(int(pid) for pid in f.read().split())
+            found = True
+        except FileNotFoundError:
+            continue
+    if found:
+        return children
+    # The kernel lacks CONFIG_PROC_CHILDREN: look for processes whose
+    # parent is this one.  One whose stat the policy does not let the
+    # caller read is missed, but it is still waited for in
+    # reap_descendants().
+    me = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % pid) as f:
+                stat = f.read()
+        except OSError:
+            continue
+        # the command name in parentheses may contain spaces
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) > 1 and int(fields[1]) == me:
+            children.add(int(pid))
+    return children
+
+
+def reap_descendants():
+    # Kill and reap every remaining child.  A killed child's own children
+    # are re-parented to this process (a subreaper), and so are found on
+    # the next pass, as is a child forked while the previous pass ran.
+    # If the policy does not let the caller kill one, wait for it to exit,
+    # so that sandbox does not return while it may hold the terminal.
+    denied = set()
+    while True:
+        for pid in list_children() - denied:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if not denied:
+                    sys.stderr.write(_("%s: not permitted to kill a process left behind by the sandboxed command; waiting for it to exit\n") % sys.argv[0])
+                    sys.stderr.flush()
+                denied.add(pid)
+        try:
+            pid, status = os.waitpid(-1, 0)
+            denied.discard(pid)
+        except ChildProcessError:
+            return
+        except InterruptedError:
+            continue
+        except KeyboardInterrupt:
+            if denied:
+                sys.stderr.write(_("%s: interrupted; processes left behind by the sandboxed command are still running: %s\n") % (sys.argv[0], " ".join(str(p) for p in sorted(denied))))
+            raise
+
+
 def error_exit(msg):
     sys.stderr.write("%s: " % sys.argv[0])
     sys.stderr.write("%s\n" % msg)
@@ -611,6 +688,11 @@ sandbox [-h] [-l level ] [-[X|M] [-H homedir] [-T tempdir]] [-I includefile ] [-
                     cmds += ["--"] + self.__paths
                 return subprocess.Popen(cmds).wait()
 
+            # The command runs in a session of its own, so a descendant
+            # that it leaves behind could go on reading the caller's
+            # terminal after sandbox has returned.  Collect such leftovers
+            # and kill them once the command has exited.
+            set_child_subreaper()
             pid = os.fork()
             if pid == 0:
                 rc = os.setsid()
@@ -618,7 +700,10 @@ sandbox [-h] [-l level ] [-[X|M] [-H homedir] [-T tempdir]] [-I includefile ] [-
                     return rc
                 selinux.setexeccon(self.__execcon)
                 os.execv(self.__cmds[0], self.__cmds)
-            rc = os.waitpid(pid, 0)
+            try:
+                rc = os.waitpid(pid, 0)
+            finally:
+                reap_descendants()
             return os.WEXITSTATUS(rc[1])
 
         finally:
