@@ -61,8 +61,9 @@ used by the application to the policy values,
 thereby allowing the application to pass its own
 fixed constants for the classes and permissions to
 these functions and internally mapping them on demand.
-However, this also requires setting up a callback as above
-to address policy reloads.
+The mapping should be established once, during initialization,
+before any other thread uses these functions; see
+.BR selinux_set_mapping(3).
 
 .BR avc_entry_ref_init ()
 initializes an

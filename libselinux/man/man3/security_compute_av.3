@@ -80,8 +80,9 @@ used by the application to the policy values,
 thereby allowing the application to pass its own
 fixed constants for the classes and permissions to
 these functions and internally mapping them on demand.
-However, this also requires setting up a callback as above
-to address policy reloads.
+The mapping should be established once, during initialization,
+before any other thread uses these functions; see
+.BR selinux_set_mapping(3).
 
 .BR security_compute_av ()
 queries whether the policy permits the source context
@@ -198,7 +199,10 @@ in
 .BR selinux_set_callback (3).
 .
 The remaining security_compute_* ()
-functions are direct kernel queries with no shared userspace state.
+functions are direct kernel queries with no shared userspace state,
+other than the class and permission mapping, if
+.BR selinux_set_mapping (3)
+is used; that function must not run concurrently with them.
 .
 .SH "SEE ALSO"
 .BR string_to_security_class (3),
