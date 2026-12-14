@@ -46,12 +46,47 @@ def restorecon(path, recursive=False, verbose=False, force=False, nthreads=1):
     selinux_restorecon_parallel(os.path.expanduser(path), restorecon_flags, nthreads)
 
 def chcon(path, context, recursive=False):
-    """ Set the SELinux context on a given path """
-    lsetfilecon(path, context)
-    if recursive:
-        for root, dirs, files in os.walk(path):
+    """ Set the SELinux context on a given path
+
+    Keyword arguments:
+    recursive -- Also set the context on everything below path, without
+    following symbolic links, except for path itself (default False). The
+    directory is opened before anything is labeled, and each entry is named
+    relative to the open descriptor of its directory in /proc/self/fd, so that
+    a directory replaced by a symbolic link in the meantime does not lead
+    outside of path. Without /proc, pathnames are used for the entries as in
+    selinux_restorecon(3).
+    """
+    is_link = os.path.islink(path)
+    if not recursive or not os.path.isdir(path):
+        lsetfilecon(path, context)
+        return
+
+    # A symbolic link given as path is followed, but only here.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    top = os.open(path, flags if is_link else flags | os.O_NOFOLLOW)
+    try:
+        realpath = os.path.realpath(path)
+        if is_link:
+            lsetfilecon(path, context)
+        else:
+            fsetfilecon(top, context)
+
+        # Names must be of the type of path, str or bytes.
+        is_bytes = isinstance(path, bytes)
+        have_proc = os.path.isdir("/proc/self/fd")
+        for root, dirs, files, dirfd in os.fwalk(b"." if is_bytes else ".",
+                                                 dir_fd=top):
+            if have_proc:
+                root = "/proc/self/fd/%d" % dirfd
+                if is_bytes:
+                    root = os.fsencode(root)
+            else:
+                root = os.path.normpath(os.path.join(realpath, root))
             for name in files + dirs:
                 lsetfilecon(os.path.join(root, name), context)
+    finally:
+        os.close(top)
 
 def copytree(src, dest):
     """ An SELinux-friendly shutil.copytree method """
