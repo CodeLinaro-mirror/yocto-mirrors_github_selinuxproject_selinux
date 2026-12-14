@@ -32,3 +32,4 @@ test-restorecon-digest
 /test-seuser-group-lookup
 /test-none-precedence
 /test-regex-stems
+/test-label-read-error
