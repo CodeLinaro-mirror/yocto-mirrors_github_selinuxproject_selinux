@@ -30,3 +30,4 @@ test-restorecon-digest
 /test-restorecon-customizable
 /test-customizable-load
 /test-seuser-group-lookup
+/test-none-precedence
