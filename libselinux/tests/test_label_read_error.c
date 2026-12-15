@@ -231,6 +231,30 @@ static void run_fallback(const char *compiler, enum fault mode)
 	assert(unlink(bin) == 0 && unlink(fc) == 0 && rmdir(dir) == 0);
 }
 
+/* The compiler must not write a .bin for a file that it cannot read. */
+static void run_compiler(const char *compiler)
+{
+	char dir[] = "/tmp/label-read-error-XXXXXX";
+	char bin[64];
+	int status;
+	pid_t pid;
+
+	assert(mkdtemp(dir));
+	assert(snprintf(bin, sizeof(bin), "%s.bin", dir) > 0);
+	pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		/* A directory can be opened, but reading it fails. */
+		execl(compiler, compiler, dir, (char *)NULL);
+		_exit(127);
+	}
+	assert(waitpid(pid, &status, 0) == pid);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+	       WEXITSTATUS(status) != 127);
+	assert(access(bin, F_OK) < 0 && errno == ENOENT);
+	assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv)
 {
 	union selinux_callback cb = { .func_log = log_callback };
@@ -249,7 +273,8 @@ int main(int argc, char **argv)
 	}
 	run_fallback(argv[1], FAULT_READ);
 	run_fallback(argv[1], FAULT_ALLOC);
-	cases += 2;
+	run_compiler(argv[1]);
+	cases += 3;
 
 	printf("Label read error: %u cases passed.\n", cases);
 	return 0;
