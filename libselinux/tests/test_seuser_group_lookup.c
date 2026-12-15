@@ -7,12 +7,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <selinux/selinux.h>
 
 /*
  * getseuserbyname() must not treat a failed user or group lookup as "not
  * a member": only an entry for the user itself may still decide the mapping.
+ * Nor may it treat a seusers file that cannot be read as missing or complete.
  * The passwd and group databases are replaced by the fakes below, so the
  * test depends on no host account and changes no host configuration.
  */
@@ -28,6 +31,10 @@ void *__wrap_malloc(size_t size);
 void *__real_malloc(size_t size);
 void *__wrap_calloc(size_t nmemb, size_t size);
 void *__real_calloc(size_t nmemb, size_t size);
+/* getline(3) is an inline wrapper of __getdelim() in optimized glibc builds. */
+ssize_t __real___getdelim(char **line, size_t *n, int delim, FILE *fp);
+ssize_t __wrap___getdelim(char **line, size_t *n, int delim, FILE *fp);
+ssize_t __wrap_getline(char **line, size_t *n, FILE *fp);
 
 #define GID_STAFF 100
 #define GID_CONFINED 200
@@ -45,6 +52,9 @@ enum fault {
 	FAULT_LIST_OOM, /* the group list cannot be allocated */
 	FAULT_LIST_GROWN, /* the group list grew between the two calls */
 	FAULT_LIST_PARTIAL, /* the group list lacks a group, without an error */
+	FAULT_SEUSERS_OPEN, /* no descriptor is left to open seusers */
+	FAULT_SEUSERS_PERM, /* seusers must not be read */
+	FAULT_SEUSERS_READ, /* reading seusers fails after the default */
 };
 
 static enum fault fault;
@@ -52,6 +62,7 @@ static const char *fault_group;
 static unsigned int grnam_calls, fault_hits, cases;
 static int fail_malloc, fail_calloc;
 static unsigned int logged;
+static char seusers[256];
 
 static int __attribute__((format(printf, 2, 3)))
 log_callback(int type, const char *fmt, ...)
@@ -196,6 +207,34 @@ void *__wrap_calloc(size_t nmemb, size_t size)
 	return __real_calloc(nmemb, size);
 }
 
+static ssize_t next_line(char **line, size_t *n, int delim, FILE *fp)
+{
+	static int pending;
+	ssize_t rc;
+
+	if (pending) {
+		pending = 0;
+		fault_hits++;
+		errno = EIO;
+		return -1;
+	}
+	rc = __real___getdelim(line, n, delim, fp);
+	if (fault == FAULT_SEUSERS_READ && rc > 0 &&
+	    !strncmp(*line, "__default__:", 12))
+		pending = 1;
+	return rc;
+}
+
+ssize_t __wrap___getdelim(char **line, size_t *n, int delim, FILE *fp)
+{
+	return next_line(line, n, delim, fp);
+}
+
+ssize_t __wrap_getline(char **line, size_t *n, FILE *fp)
+{
+	return next_line(line, n, '\n', fp);
+}
+
 static void put_file(const char *path, const char *text)
 {
 	FILE *fp = fopen(path, "w");
@@ -215,16 +254,33 @@ static void run_case(int api, const char *name, enum fault how,
 {
 	char *sentinel = (char *)&cases;
 	char *r_seuser = sentinel, *r_level = sentinel;
-	int rc;
+	struct rlimit limit, none;
+	int rc, saved_errno;
 
 	fault = how;
 	fault_group = group;
 	grnam_calls = fault_hits = 0;
+	if (how == FAULT_SEUSERS_OPEN) {
+		assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+		none = limit;
+		none.rlim_cur = 0;
+		assert(setrlimit(RLIMIT_NOFILE, &none) == 0);
+		fault_hits++;
+	} else if (how == FAULT_SEUSERS_PERM) {
+		assert(chmod(seusers, 0) == 0);
+		fault_hits++;
+	}
 	errno = ERANGE;
 	if (api == 0)
 		rc = getseuserbyname(name, &r_seuser, &r_level);
 	else
 		rc = getseuser(name, "login", &r_seuser, &r_level);
+	saved_errno = errno;
+	if (how == FAULT_SEUSERS_OPEN)
+		assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+	else if (how == FAULT_SEUSERS_PERM)
+		assert(chmod(seusers, 0600) == 0);
+	errno = saved_errno;
 	assert(!fail_malloc && !fail_calloc);
 	assert(grnam_calls == lookups);
 	if (seuser) {
@@ -250,7 +306,6 @@ static void run_case(int api, const char *name, enum fault how,
 int main(void)
 {
 	char root[] = "/tmp/selinux-seuser-group-XXXXXX";
-	char seusers[256];
 	/* libsemanage sorts seusers by name: groups, default, then users. */
 	const char *group_first = "%confined:group_u:s0\n"
 				  "__default__:default_u:s0-s0:c0.c1023\n"
@@ -361,9 +416,36 @@ int main(void)
 		put_file(seusers, "__default__:default_u:s0\n");
 		run_case(api, "alice", FAULT_PWNAM, NULL, "default_u", "s0", 0,
 			 0);
+
+		/*
+		 * If seusers cannot be read, neither the default nor the name
+		 * of the Linux user may stand in for an entry that was missed.
+		 */
+		put_file(seusers, "%confined:group_u:s0\n"
+				  "bob:bob_u:s0\n"
+				  "__default__:default_u:s0\n"
+				  "carol:carol_u:s0\n");
+		run_case(api, "carol", FAULT_SEUSERS_OPEN, NULL, NULL, NULL,
+			 EMFILE, 0);
+		/* Permissions do not stop root. */
+		if (geteuid() != 0)
+			run_case(api, "carol", FAULT_SEUSERS_PERM, NULL, NULL,
+				 NULL, EACCES, 0);
+		run_case(api, "carol", FAULT_NONE, NULL, "carol_u", "s0", 0, 1);
+		run_case(api, "carol", FAULT_SEUSERS_READ, NULL, NULL, NULL,
+			 EIO, 1);
+		/* Even if a group matched: an own entry would override it. */
+		run_case(api, "alice", FAULT_SEUSERS_READ, NULL, NULL, NULL,
+			 EIO, 1);
+		/* An entry for the user before the error is final. */
+		run_case(api, "bob", FAULT_SEUSERS_READ, NULL, "bob_u", "s0", 0,
+			 1);
+
+		/* Without seusers the Linux user name is used. */
+		assert(unlink(seusers) == 0);
+		run_case(api, "alice", FAULT_NONE, NULL, "alice", NULL, 0, 0);
 	}
 
-	assert(unlink(seusers) == 0);
 	assert(rmdir(root) == 0);
 	printf("PASS %u seuser group lookup cases\n", cases);
 	return 0;

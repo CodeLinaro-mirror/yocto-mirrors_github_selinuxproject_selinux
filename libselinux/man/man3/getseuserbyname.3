@@ -28,6 +28,16 @@ is set appropriately.
 The errors documented for the
 .BR stat (2)
 system call are also applicable here.
+
+If the
+.I seusers
+file does not exist, the Linux username is returned as the SELinux username,
+with no level.  If the file exists but cannot be opened or read, for example
+because of
+.B EACCES
+or
+.BR EMFILE ,
+the function fails.
 .
 .SH "SEE ALSO"
 .BR selinux "(8)"

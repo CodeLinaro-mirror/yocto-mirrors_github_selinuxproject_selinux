@@ -252,8 +252,12 @@ int getseuserbyname(const char *name, char **r_seuser, char **r_level)
 		giderr = errno;
 
 	cfg = selinux_policy_fopen(selinux_usersconf_path(), "re");
-	if (!cfg)
+	if (!cfg) {
+		/* Only a missing file means that there are no mappings. */
+		if (errno != ENOENT)
+			return -1;
 		goto nomatch;
+	}
 
 	__fsetlocking(cfg, FSETLOCKING_BYCALLER);
 	while (getline(&buffer, &size, cfg) > 0) {
@@ -300,6 +304,20 @@ int getseuserbyname(const char *name, char **r_seuser, char **r_level)
 		free(username);
 		username = NULL;
 		seuser = NULL;
+	}
+
+	/* getline() also returns -1 on an error. An entry for the user, which
+	   overrides the others, may be in the part that was not read. */
+	if (!seuser && (ferror(cfg) || !feof(cfg))) {
+		rc = errno ? errno : EIO;
+		free(buffer);
+		fclose(cfg);
+		free(defaultseuser);
+		free(defaultlevel);
+		free(groupseuser);
+		free(grouplevel);
+		errno = rc;
+		return -1;
 	}
 
 	free(buffer);
