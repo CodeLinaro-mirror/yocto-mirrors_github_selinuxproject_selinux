@@ -21,5 +21,6 @@ test-restorecon-digest
 /test-regex-context-lifetime
 /test-context-level
 /test-label-fallback
+/test-optional-files
 /test-avc-stale-locks
 /test-check-access-unknown
