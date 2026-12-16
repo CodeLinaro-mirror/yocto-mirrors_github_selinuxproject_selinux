@@ -1399,6 +1399,7 @@ static int semanage_direct_commit(semanage_handle_t *sh)
 		ibendports_modified;
 	dbase_config_t *users = semanage_user_dbase_local(sh);
 	dbase_config_t *users_base = semanage_user_base_dbase_local(sh);
+	dbase_config_t *pusers = semanage_user_dbase_policy(sh);
 	dbase_config_t *pusers_base = semanage_user_base_dbase_policy(sh);
 	dbase_config_t *pusers_extra = semanage_user_extra_dbase_policy(sh);
 	dbase_config_t *ports = semanage_port_dbase_local(sh);
@@ -1754,6 +1755,11 @@ static int semanage_direct_commit(semanage_handle_t *sh)
 	retval = semanage_base_merge_components(sh);
 	if (retval < 0)
 		goto cleanup;
+
+	/* The join of the policy users may have been cached earlier in this
+	 * transaction. Drop it, so that the validation of the local seusers
+	 * and genhomedircon see the users just merged into its parts. */
+	pusers->dtable->drop_cache(pusers->dbase);
 
 	if (do_write_kernel) {
 		/* Write new kernel policy. */
