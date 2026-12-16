@@ -295,7 +295,15 @@ int semanage_direct_connect(semanage_handle_t *sh)
 
 	/* Object databases: local modifications + policy */
 	if (user_base_policydb_dbase_init(
-		    sh, semanage_user_base_dbase_policy(sh)) < 0)
+		    sh, semanage_path(SEMANAGE_ACTIVE, SEMANAGE_STORE_KERNEL),
+		    semanage_path(SEMANAGE_TMP, SEMANAGE_STORE_KERNEL),
+		    semanage_user_base_dbase_policy(sh)) < 0)
+		goto err;
+
+	if (user_base_policydb_dbase_init(
+		    sh, semanage_path_read(SEMANAGE_ACTIVE, SEMANAGE_LINKED),
+		    semanage_path(SEMANAGE_TMP, SEMANAGE_LINKED),
+		    semanage_user_base_dbase_linked(sh)) < 0)
 		goto err;
 
 	if (user_extra_file_dbase_init(
@@ -429,6 +437,7 @@ static int semanage_direct_disconnect(semanage_handle_t *sh)
 
 	/* Release object databases: local modifications + policy */
 	user_base_policydb_dbase_release(semanage_user_base_dbase_policy(sh));
+	user_base_policydb_dbase_release(semanage_user_base_dbase_linked(sh));
 	user_extra_file_dbase_release(semanage_user_extra_dbase_policy(sh));
 	user_join_dbase_release(semanage_user_dbase_policy(sh));
 	port_policydb_dbase_release(semanage_port_dbase_policy(sh));

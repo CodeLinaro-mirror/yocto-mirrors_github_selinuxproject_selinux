@@ -36,6 +36,10 @@ static const char base[] =
 	"(userrole system_u test_r)\n"
 	"(userlevel system_u (s0))\n"
 	"(userrange system_u ((s0) (s0)))\n"
+	"(user wide_u)\n"
+	"(userrole wide_u test_r)\n"
+	"(userlevel wide_u (s0))\n"
+	"(userrange wide_u ((s0) (s0 (c0))))\n"
 	"(sidcontext security (system_u object_r test_t ((s0) (s0))))\n"
 	"(class test_class (test_perm))\n"
 	"(classorder (test_class))\n"
@@ -111,6 +115,16 @@ static void set_user(semanage_handle_t *sh, const char *name, const char *range,
 	assert(semanage_user_add_role(sh, user, "test_r") >= 0);
 	assert(semanage_user_modify_local(sh, key, user) >= 0);
 	semanage_user_free(user);
+	semanage_user_key_free(key);
+}
+
+/* Delete the local record of a user. */
+static void del_user(semanage_handle_t *sh, const char *name)
+{
+	semanage_user_key_t *key;
+
+	assert(semanage_user_key_create(sh, name, &key) >= 0);
+	assert(semanage_user_del_local(sh, key) >= 0);
 	semanage_user_key_free(key);
 }
 
@@ -196,6 +210,74 @@ static void test_commit(void)
 	check_login("fourth", NULL, NULL);
 }
 
+/* Without a range, the mapping gets that of the user. */
+static void test_default_range(void)
+{
+	semanage_handle_t *sh;
+
+	/* A user added in the transaction */
+	sh = begin();
+	set_user(sh, "fifth_u", "s0-s0:c0", 0);
+	assert(set_login(sh, "fifth", "fifth_u", NULL) >= 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	check_login("fifth", "fifth_u", "s0-s0:c0");
+
+	/* A user modified in the transaction */
+	sh = begin();
+	set_user(sh, "fifth_u", "s0", 1);
+	assert(set_login(sh, "fifth", "fifth_u", NULL) >= 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	check_login("fifth", "fifth_u", "s0");
+
+	/* A policy user whose wider override is deleted in the transaction */
+	sh = begin();
+	set_user(sh, "system_u", "s0-s0:c0", 1);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	sh = begin();
+	del_user(sh, "system_u");
+	assert(set_login(sh, "tenth", "system_u", NULL) >= 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	check_login("tenth", "system_u", "s0");
+
+	/* A user with no local record */
+	sh = begin();
+	assert(set_login(sh, "sixth", "system_u", NULL) >= 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	check_login("sixth", "system_u", "s0");
+
+	/* A user that does not exist */
+	sh = begin();
+	assert(set_login(sh, "seventh", "missing_u", NULL) < 0);
+	end(sh);
+
+	/* The same with a narrower override */
+	sh = begin();
+	set_user(sh, "wide_u", "s0", 1);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	sh = begin();
+	del_user(sh, "wide_u");
+	assert(set_login(sh, "eighth", "wide_u", NULL) >= 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	check_login("eighth", "wide_u", "s0-s0:c0");
+
+	/* A user that only had a local record, deleted in the transaction */
+	sh = begin();
+	set_user(sh, "local_u", "s0", 0);
+	assert(semanage_commit(sh) >= 0);
+	end(sh);
+	sh = begin();
+	del_user(sh, "local_u");
+	assert(set_login(sh, "ninth", "local_u", NULL) < 0);
+	end(sh);
+}
+
 /* Does a path with this last component have a home directory context? */
 static bool has_homedir_context(const char *last)
 {
@@ -277,6 +359,7 @@ int main(void)
 	end(sh);
 
 	test_commit();
+	test_default_range();
 	test_homedir_contexts();
 
 	assert(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
