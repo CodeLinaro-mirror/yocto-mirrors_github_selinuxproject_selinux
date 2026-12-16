@@ -154,6 +154,17 @@ int selinux_status_updated(void)
 			__pthread_mutex_unlock(&status_lock);
 			return -1;
 		}
+	} else if (enforcing && !avc_setenforce && avc_reset_pending &&
+		   last_policyload == policyload) {
+		/*
+		 * The mode is already set if a callback for the reset has
+		 * failed: repeat the reset until it succeeds. A policy load
+		 * does that by itself below.
+		 */
+		if (avc_ss_reset(0) < 0) {
+			__pthread_mutex_unlock(&status_lock);
+			return -1;
+		}
 	}
 	if (last_policyload != policyload) {
 		if (avc_process_policyload(policyload) < 0) {

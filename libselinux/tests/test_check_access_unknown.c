@@ -27,6 +27,7 @@ int __wrap_security_compute_av_flags_raw(const char *scon, const char *tcon,
 
 static char root[] = "/tmp/check-access-unknown-XXXXXX";
 static unsigned cases, decisions;
+static uint32_t policyloads = 1;
 
 int __wrap_is_selinux_enabled(void)
 {
@@ -96,8 +97,8 @@ static void put(const char *name, const void *data, size_t len)
 static void set_mode(int enforcing)
 {
 	static uint32_t sequence;
-	const uint32_t page[5] = { 1, sequence += 2, (uint32_t)enforcing, 1,
-				   1 };
+	const uint32_t page[5] = { 1, sequence += 2, (uint32_t)enforcing,
+				   policyloads, 1 };
 
 	put("enforce", enforcing ? "1" : "0", 1);
 	put("status", page, sizeof(page));
@@ -297,6 +298,54 @@ static void open_again_callback_fails(void)
 	expect_open("1", 1, 0, 8);
 }
 
+static void expect_updated(int rc, unsigned total)
+{
+	errno = 0;
+	assert(selinux_status_updated() == rc);
+	assert(rc >= 0 || errno == callback_error);
+	assert(callbacks == total);
+}
+
+/* Likewise if the system has become enforcing. */
+static void setenforce_callback_fails(void)
+{
+	set_mode(0);
+	assert(avc_open(NULL, 0) == 0);
+	add_reset_callback();
+	expect_known(1, 1);
+
+	callback_error = EIO;
+	set_mode(1);
+	expect_updated(-1, 1);
+	expect_updated(-1, 2);
+	/* Checks go on with the new mode, and repeat the reset as well. */
+	expect_known(0, 2);
+	assert(callbacks > 2);
+	callback_error = 0;
+	callbacks = 0;
+	expect_updated(1, 1);
+	expect_updated(0, 1);
+	expect_known(0, 3);
+
+	/* Permissive mode does not need the reset. */
+	set_mode(0);
+	expect_updated(1, 1);
+	callback_error = EIO;
+	set_mode(1);
+	expect_updated(-1, 2);
+	set_mode(0);
+	expect_updated(1, 2);
+
+	/* With a policy load there is one reset for both. */
+	set_mode(1);
+	expect_updated(-1, 3);
+	callback_error = 0;
+	policyloads++;
+	set_mode(1);
+	expect_updated(1, 4);
+	expect_updated(0, 4);
+}
+
 /* Without a status page the mode must not depend on notifications. */
 static void lost_notification(void)
 {
@@ -367,6 +416,7 @@ int main(void)
 	run(open_again);
 	run(open_again_cached);
 	run(open_again_callback_fails);
+	run(setenforce_callback_fails);
 	run(lost_notification);
 	run(passwd_access);
 
